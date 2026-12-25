@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#17594a">
+<title>YouTube vers Markdown</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f5f4; --card: #fff; --ink: #16211e; --soft: #55645f;
+    --line: #cdd6d2; --main: #17594a; --on-main: #fff; --tint: #e0ece8; --bad: #a3261d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101614; --card: #1a2320; --ink: #e8eeec; --soft: #a3b3ad;
+      --line: #35433e; --main: #7fd0b9; --on-main: #08231c; --tint: #21342e; --bad: #ff9a90;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    font: 1rem/1.5 system-ui, sans-serif; color: var(--ink); background: var(--bg);
+    max-width: 680px; margin: 0 auto; padding: 20px 16px 48px;
+  }
+  h1 { font-size: 1.35rem; line-height: 1.25; margin: 0 0 20px; }
+  h2 { font-size: 1.05rem; margin: 0 0 8px; }
+  section { margin-bottom: 28px; }
+  textarea, pre {
+    width: 100%; margin: 0 0 10px; padding: 12px; border: 1px solid var(--line);
+    border-radius: 8px; background: var(--card); color: var(--ink);
+  }
+  textarea { font: inherit; min-height: 110px; resize: vertical; display: block; }
+  pre { font: .85rem/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  button {
+    font: inherit; font-weight: 600; min-height: 48px; padding: 10px 16px; width: 100%;
+    border: 1px solid var(--main); border-radius: 8px; background: none; color: var(--main); cursor: pointer;
+  }
+  button.main { background: var(--main); color: var(--on-main); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+  .actions { display: grid; gap: 10px; }
+  #status { margin: 0 0 12px; }
+  #status:empty { display: none; }
+  #status.bad { color: var(--bad); }
+  #result { background: var(--tint); border-radius: 12px; padding: 16px; }
+  .hint { color: var(--soft); font-size: .9rem; margin: 0 0 10px; }
+  ol { list-style: none; margin: 0 0 12px; padding: 0; }
+  li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  li small { color: var(--soft); display: block; }
+</style>
+</head>
+<body>
+<h1>YouTube vers Markdown</h1>
+
+<section id="result" hidden>
+  <h2 id="resultTitle"></h2>
+  <p id="status" role="status"></p>
+  <pre id="output" hidden></pre>
+  <ol id="changes" hidden></ol>
+  <div class="actions">
+    <button id="share" class="main" hidden>Partager vers Markor</button>
+    <button id="copy" hidden>Copier</button>
+    <button id="save" class="main" hidden>Enregistrer dans le fichier</button>
+    <button id="undo" hidden>Rétablir l'original</button>
+    <button id="download" hidden>Télécharger une copie convertie</button>
+  </div>
+</section>
+
+<section>
+  <h2>Un lien ou un texte</h2>
+  <textarea id="input" aria-label="Texte contenant des liens YouTube" placeholder="Colle ici un ou plusieurs liens YouTube"></textarea>
+  <button id="convert">Convertir le texte</button>
+</section>
+
+<section>
+  <h2>Un fichier .md</h2>
+  <p class="hint">Seuls les liens YouTube bruts changent. Rien n'est écrit avant ta validation.</p>
+  <button id="open">Choisir un fichier</button>
+  <input id="file" type="file" hidden>
+</section>
+
+<script>
+/* ===== 1. Moteur de conversion : fonctions pures, sans page ni réseau ===== */
+const Converter = (() => {
+  const YT = /https?:\/\/(?:(?:www|m|music)\.)?(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?|shorts\/|live\/|embed\/))[^\s<>"'\]|]*/gi;
+
+  // Zones à ne jamais toucher : déjà en Markdown, code, HTML, en-tête YAML.
+  const PROTECTED = [
+    /^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?=\r?\n|$)/g,
+    /^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*?(?:\n[ \t>]*\1[`~]*[ \t]*(?=\r?\n|$)|$(?![\s\S]))|$(?![\s\S]))/gm,
+    /(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\r?\n)[\s\S])*?[^`]\1(?!`)/g,
+    /<!--[\s\S]*?-->/g,
+    /<(a|iframe|pre|code|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi,
+    /<\/?[a-z][\w-]*(?:\s[^>]*)?\/?>/gi,
+    /\[!\[[^\]]*\]\([^)\n]*\)\]\([^)\n]*\)/g,
+    /!?\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*\]\([^)\n]*\)/g,
+    /\[\[[^\]\n]*\]\]/g,
+    /^[ \t]*\[[^\]\n]+\]:[^\n]*/gm
+  ];
+
+  function protectedRanges(text) {
+    const ranges = [];
+    for (const re of PROTECTED)
+      for (const m of text.matchAll(re)) ranges.push([m.index, m.index + m[0].length]);
+    return ranges;
+  }
+
+  function parseUrl(raw) {
+    let url;
+    try { url = new URL(raw); } catch { return null; }
+    const parts = url.pathname.split('/').filter(Boolean);
+    const id = url.hostname.endsWith('youtu.be') ? parts[0]
+      : parts[0] === 'watch' ? url.searchParams.get('v') : parts[1];
+    if (!/^[\w-]{11}$/.test(id || '')) return null;
+    const t = url.searchParams.get('t') || url.searchParams.get('start');
+    const time = /^[\dhms]+$/.test(t || '') ? '&t=' + t : '';
+    return { id, url: 'https://youtube.com/watch?v=' + id + time };
+  }
+
+  function findLinks(text) {
+    const ranges = protectedRanges(text);
+    const links = [];
+    for (const m of text.matchAll(YT)) {
+      const raw = m[0].replace(/[).,;:!?*~]+$/, '');
+      const video = parseUrl(raw);
+      if (!video) continue;
+      let start = m.index, end = start + raw.length;
+      if (ranges.some(([a, b]) => start < b && end > a)) continue;
+      if (text[start - 1] === '<' && text[end] === '>') { start--; end++; }
+      links.push({ ...video, start, end });
+    }
+    return links;
+  }
+
+  const escapeTitle = s => s.replace(/\s+/g, ' ').trim().replace(/[\\\[\]`*_<|]/g, '\\$&');
+
+  // Décide, pour chaque lien, ce qui est remplacé et d'où vient le titre.
+  function plan(text) {
+    const links = findLinks(text);
+    return links.map((link, i) => {
+      const bol = text.lastIndexOf('\n', link.start - 1) + 1;
+      let eol = text.indexOf('\n', link.end);
+      if (eol < 0) eol = text.length;
+      const before = text.slice(bol, link.start);
+      const after = text.slice(link.end, eol);
+      const alone = !after.trim() && !(links[i - 1] && links[i - 1].end > bol)
+        && !/^\s*(?:>\s*)*\|/.test(before);
+      const [, quote, marker, task] =
+        before.match(/^(\uFEFF?[ \t]*(?:>[ \t]?)*)((?:(?:[-*+]|\d+[.)]|#{1,6})[ \t]+)?)((?:\[[ xX]\][ \t]+)?)/);
+      const prefix = quote + marker + task;
+      const label = before.slice(prefix.length);
+      // Une ligne « Titre lien » : le texte devient le titre, comme à l'origine.
+      const usable = alone && !/[\[\]`<>]|https?:/.test(label);
+      const title = usable ? label.replace(/[\s:|–—-]+$/, '').trim() : '';
+      const indent = /#/.test(marker) ? '' : ' '.repeat(marker.length);
+      const eolChars = text[eol - 1] === '\r' || (eol === text.length && /\r\n/.test(text)) ? '\r\n' : '\n';
+      return {
+        ...link,
+        start: title ? bol + prefix.length : link.start,
+        title,
+        separator: alone && (usable || !label.trim()) ? eolChars + quote.replace('\uFEFF', '') + indent : ' '
+      };
+    });
+  }
+
+  function render(item, titles) {
+    const title = item.title || escapeTitle(titles.get(item.id) || '') || 'Vidéo YouTube';
+    const thumb = `https://img.youtube.com/vi/${item.id}/0.jpg`;
+    return `[${title}](${item.url})${item.separator}[![${title}](${thumb})](${item.url})`;
+  }
+
+  // Remplace uniquement les intervalles prévus : tout le reste est recopié tel quel.
+  function apply(text, items, titles) {
+    let out = '', pos = 0;
+    for (const it of items) {
+      out += text.slice(pos, it.start) + render(it, titles);
+      pos = it.end;
+    }
+    return out + text.slice(pos);
+  }
+
+  // Mode texte : ne garde que les liens convertis.
+  const extract = (items, titles) =>
+    items.map(it => render({ ...it, separator: '\n' }, titles)).join('\n\n');
+
+  return { plan, apply, extract };
+})();
+
+/* ===== 2. Titres des vidéos ===== */
+const Titles = (() => {
+  const cache = new Map();
+  const SOURCES = [
+    id => 'https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id),
+    id => 'https://noembed.com/embed?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id)
+  ];
+  async function one(id) {
+    for (const source of SOURCES) {
+      try {
+        const res = await fetch(source(id), { signal: AbortSignal.timeout(5000), credentials: 'omit' });
+        const title = res.ok && (await res.json()).title;
+        if (title) { cache.set(id, title); return; }
+      } catch { /* source suivante */ }
+    }
+  }
+  async function load(items) {
+    const queue = [...new Set(items.filter(i => !i.title).map(i => i.id))].filter(id => !cache.has(id));
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      while (queue.length) await one(queue.shift());
+    }));
+    return cache;
+  }
+  return { load };
+})();
+
+/* ===== 3. Interface ===== */
+const $ = id => document.getElementById(id);
+const plural = (n, s, p) => n + ' ' + (n > 1 ? p : s);
+let doc = null;      // fichier ouvert : { name, handle, original, converted, modified }
+let job = 0;         // un nouveau traitement annule l'affichage du précédent
+
+function show(title, message, visible = [], bad = false) {
+  $('result').hidden = false;
+  $('resultTitle').textContent = title;
+  status(message, bad);
+  for (const id of ['output', 'changes', 'share', 'copy', 'save', 'undo', 'download'])
+    $(id).hidden = !visible.includes(id);
+}
+function status(message, bad = false) {
+  $('status').textContent = message;
+  $('status').classList.toggle('bad', bad);
+}
+function missing(items, titles) {
+  const n = items.filter(i => !i.title && !titles.get(i.id)).length;
+  return n ? ` Titre introuvable pour ${plural(n, 'vidéo', 'vidéos')} : « Vidéo YouTube » est utilisé.` : '';
+}
+
+async function convertText(text, sharedTitle = '') {
+  const mine = ++job;
+  doc = null;
+  const items = Converter.plan(text);
+  if (!items.length) return show('Aucun lien à convertir', 'Je ne trouve pas de lien YouTube brut dans ce texte.', [], true);
+  show('Conversion en cours', 'Recherche des titres…');
+  const titles = new Map(await Titles.load(items));
+  if (mine !== job) return;
+  if (sharedTitle && items.length === 1 && !titles.has(items[0].id)) titles.set(items[0].id, sharedTitle);
+  $('output').textContent = Converter.extract(items, titles);
+  show(plural(items.length, 'lien converti', 'liens convertis'), missing(items, titles).trim(),
+    ['output', 'copy', ...(navigator.share ? ['share'] : [])]);
+}
+
+async function convertFile(file, handle) {
+  const mine = ++job;
+  doc = null;
+  let original;
+  try {
+    // ignoreBOM conserve le BOM ; fatal évite d'abîmer un fichier non UTF-8.
+    original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+  } catch {
+    return show(file.name, "Ce fichier n'est pas lisible comme texte UTF-8. Il n'a pas été modifié.", [], true);
+  }
+  const items = Converter.plan(original);
+  if (!items.length) return show(file.name, 'Aucun lien YouTube brut à convertir. Le fichier reste tel quel.');
+  show(file.name, 'Recherche des titres…');
+  const titles = await Titles.load(items);
+  if (mine !== job) return;
+  doc = { name: file.name, handle, original, modified: file.lastModified,
+          converted: Converter.apply(original, items, titles) };
+  $('changes').replaceChildren(...items.map(it => {
+    const li = document.createElement('li'), small = document.createElement('small');
+    li.textContent = it.title || titles.get(it.id) || 'Vidéo YouTube';
+    small.textContent = 'Ligne ' + original.slice(0, it.start).split('\n').length + ', ' + it.url;
+    li.append(small);
+    return li;
+  }));
+  show(file.name, `${plural(items.length, 'lien sera converti', 'liens seront convertis')}.` + missing(items, titles),
+    ['changes', 'download', ...(handle ? ['save'] : [])]);
+}
+
+async function write(content) {
+  const w = await doc.handle.createWritable();
+  await w.write(content);
+  await w.close();
+  doc.modified = (await doc.handle.getFile()).lastModified;
+}
+
+function download(name, content) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([content], { type: 'text/markdown' }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+$('convert').onclick = () => convertText($('input').value);
+
+$('open').onclick = async () => {
+  if (!window.showOpenFilePicker) return $('file').click();
+  try {
+    const [handle] = await window.showOpenFilePicker();
+    await convertFile(await handle.getFile(), handle);
+  } catch (e) {
+    if (e.name !== 'AbortError') $('file').click();
+  }
+};
+$('file').onchange = e => {
+  const file = e.target.files[0];
+  if (file) convertFile(file, null);
+  e.target.value = '';
+};
+
+$('save').onclick = async () => {
+  $('save').disabled = true;
+  try {
+    if ((await doc.handle.getFile()).lastModified !== doc.modified) {
+      status('Le fichier a changé depuis son ouverture. Choisis-le à nouveau pour ne rien écraser.', true);
+      return;
+    }
+    await write(doc.converted);
+    show(doc.name, 'Fichier enregistré.', ['undo']);
+  } catch (e) {
+    status("Enregistrement impossible à cet emplacement. Vérifie le fichier, ou télécharge une copie convertie.", true);
+    $('undo').hidden = false;
+  } finally { $('save').disabled = false; }
+};
+$('undo').onclick = async () => {
+  try {
+    if ((await doc.handle.getFile()).lastModified !== doc.modified)
+      throw new Error('modifié entre-temps');
+    await write(doc.original);
+    show(doc.name, 'Le contenu original est rétabli.');
+  } catch {
+    download('original-' + doc.name, doc.original);
+    status("Rétablissement impossible sur place : l'original a été téléchargé.", true);
+  }
+};
+$('download').onclick = () => download(doc.name, doc.converted);
+
+// Texte seul : ajouter url ou title ferait insérer un second lien par Android.
+$('share').onclick = async () => {
+  try { await navigator.share({ text: $('output').textContent }); }
+  catch (e) { if (e.name !== 'AbortError') status('Partage impossible. Utilise « Copier ».', true); }
+};
+$('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('output').textContent);
+    status('Copié.');
+  } catch {
+    getSelection().selectAllChildren($('output'));
+    status(document.execCommand('copy') ? 'Copié.' : 'Copie bloquée : le texte est sélectionné, copie-le à la main.');
+  }
+};
+
+/* ===== 4. PWA : service worker et réception d'un partage ===== */
+if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
+  navigator.serviceWorker.register('sw.js').catch(console.warn);
+
+const shared = new URLSearchParams(location.search);
+if (['title', 'text', 'url'].some(k => shared.get(k))) {
+  const raw = ['text', 'url', 'title'].map(k => shared.get(k) || '');
+  // Uniquement l'URL : le titre exact vient de YouTube, pas de la phrase de partage.
+  const link = raw.join(' ').match(/https?:\/\/\S+/);
+  $('input').value = link ? link[0] : raw.join(' ').trim();
+  const title = (shared.get('title') || '').replace(/^.*?["«“]\s*(.+?)\s*["»”].*$/, '$1');
+  convertText($('input').value, /https?:/.test(title) ? '' : title);
+}
+</script>
+</body>
+</html>
