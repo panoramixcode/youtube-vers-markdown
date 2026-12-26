@@ -3,20 +3,30 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#17594a">
+<!-- Couleur de la barre d'état Android, selon le thème du téléphone. -->
+<meta name="theme-color" content="#f2f4f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#11141d" media="(prefers-color-scheme: dark)">
 <title>YouTube vers Markdown</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
 <style>
+  /* THÈME « BLEU NUIT ». Toutes les couleurs sont ici : pour changer
+     d'apparence, il suffit de modifier ces deux blocs (clair, puis sombre).
+       bg / card      fond de la page / des cadres
+       ink / soft     texte principal / secondaire
+       main / on-main couleur des boutons / texte posé dessus
+       tint           fond du cadre de résultat
+       line / bad     bordures / messages d'erreur */
   :root {
     color-scheme: light dark;
-    --bg: #f3f5f4; --card: #fff; --ink: #16211e; --soft: #55645f;
-    --line: #cdd6d2; --main: #17594a; --on-main: #fff; --tint: #e0ece8; --bad: #a3261d;
+    --bg: #f2f4f9; --card: #fff; --ink: #171c2a; --soft: #566079;
+    --line: #cbd2e1; --main: #2857b8; --on-main: #fff; --tint: #e3ebfb; --bad: #a3261d;
+    --radius: 14px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #101614; --card: #1a2320; --ink: #e8eeec; --soft: #a3b3ad;
-      --line: #35433e; --main: #7fd0b9; --on-main: #08231c; --tint: #21342e; --bad: #ff9a90;
+      --bg: #11141d; --card: #1b2030; --ink: #e9ecf4; --soft: #a5aec2;
+      --line: #353d54; --main: #8db4ff; --on-main: #0b1a38; --tint: #1e2a45; --bad: #ff9a90;
     }
   }
   * { box-sizing: border-box; }
@@ -27,16 +37,19 @@
   }
   h1 { font-size: 1.35rem; line-height: 1.25; margin: 0 0 20px; }
   h2 { font-size: 1.05rem; margin: 0 0 8px; }
-  section { margin-bottom: 28px; }
+  section {
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 16px; margin-bottom: 16px;
+  }
   textarea, pre {
     width: 100%; margin: 0 0 10px; padding: 12px; border: 1px solid var(--line);
-    border-radius: 8px; background: var(--card); color: var(--ink);
+    border-radius: 12px; background: var(--bg); color: var(--ink);
   }
   textarea { font: inherit; min-height: 110px; resize: vertical; display: block; }
   pre { font: .85rem/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
   button {
     font: inherit; font-weight: 600; min-height: 48px; padding: 10px 16px; width: 100%;
-    border: 1px solid var(--main); border-radius: 8px; background: none; color: var(--main); cursor: pointer;
+    border: 1px solid var(--main); border-radius: 12px; background: none; color: var(--main); cursor: pointer;
   }
   button.main { background: var(--main); color: var(--on-main); }
   button:disabled { opacity: .5; cursor: default; }
@@ -45,7 +58,8 @@
   #status { margin: 0 0 12px; }
   #status:empty { display: none; }
   #status.bad { color: var(--bad); }
-  #result { background: var(--tint); border-radius: 12px; padding: 16px; }
+  #result { background: var(--tint); border-color: transparent; }
+  ::placeholder { color: var(--soft); opacity: 1; }
   .hint { color: var(--soft); font-size: .9rem; margin: 0 0 10px; }
   ol { list-style: none; margin: 0 0 12px; padding: 0; }
   li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
@@ -85,7 +99,7 @@
 <section>
   <h2>Un fichier .md</h2>
   <p class="hint">Seuls les liens YouTube bruts changent. Rien n'est écrit avant ta validation. Tu peux aussi y chercher les vidéos disparues.</p>
-  <button id="open">Choisir un fichier</button>
+  <button id="open" class="main">Choisir un fichier</button>
   <input id="file" type="file" hidden>
 </section>
 
