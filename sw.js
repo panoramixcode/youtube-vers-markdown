@@ -16,7 +16,9 @@ self.addEventListener('fetch', e => {
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     try {
-      const res = await fetch(e.request);
+      // key et non e.request : le lien partagé reste ainsi sur le téléphone,
+      // au lieu de partir vers GitHub dans l'adresse de la page.
+      const res = await fetch(key);
       if (res.ok) e.waitUntil(cache.put(key, res.clone()));
       return res;
     } catch (err) {
