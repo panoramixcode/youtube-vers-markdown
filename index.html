@@ -55,6 +55,8 @@
   button:disabled { opacity: .5; cursor: default; }
   :focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
   .actions { display: grid; gap: 10px; }
+  #notes { margin-bottom: 10px; }
+  #notes button { overflow-wrap: anywhere; }
   #status { margin: 0 0 12px; }
   #status:empty { display: none; }
   #status.bad { color: var(--bad); }
@@ -79,9 +81,10 @@
   <pre id="output" hidden></pre>
   <ol id="changes" hidden></ol>
   <ol id="dead" hidden></ol>
+  <div id="notes" class="actions" hidden></div>
   <div class="actions">
     <button id="remove" class="main" hidden>Effacer les liens cochés</button>
-    <button id="share" class="main" hidden>Partager vers Markor</button>
+    <button id="share" hidden>Partager…</button>
     <button id="copy" hidden>Copier</button>
     <button id="save" class="main" hidden>Enregistrer dans le fichier</button>
     <button id="check" hidden>Vérifier les vidéos</button>
@@ -439,7 +442,62 @@ const Cleaner = (() => {
   return { listVideos, removeVideos, check };
 })();
 
-/* ===== 4. Interface ===== */
+/* ===== 4. Notes récentes : retenir les fichiers où l'on ajoute ===== */
+// Une page web ne connaît jamais le chemin d'un fichier. Le navigateur lui
+// remet un "handle" : un jeton d'accès au fichier choisi. localStorage ne
+// garde que du texte ; IndexedDB, elle, sait conserver ces jetons.
+const Notes = (() => {
+  const MAX = 4; // au-delà, la liste de boutons devient longue à lire
+
+  // Ouvre la base, puis exécute une seule opération : lire ou écrire la liste.
+  function access(mode, action) {
+    return new Promise((resolve, reject) => {
+      const opening = indexedDB.open('yt-md', 1);
+      opening.onupgradeneeded = () => opening.result.createObjectStore('notes');
+      opening.onerror = () => reject(opening.error);
+      opening.onsuccess = () => {
+        const db = opening.result;
+        const transaction = db.transaction('notes', mode);
+        const request = action(transaction.objectStore('notes'));
+        transaction.oncomplete = () => { db.close(); resolve(request.result); };
+        transaction.onabort = () => { db.close(); reject(transaction.error); };
+      };
+    });
+  }
+
+  // La mémoire est un confort : si elle est indisponible, on continue sans.
+  const list = async () => {
+    try { return (await access('readonly', store => store.get('recent'))) || []; }
+    catch { return []; }
+  };
+  const save = async handles => {
+    try { await access('readwrite', store => store.put(handles, 'recent')); }
+    catch (e) { console.warn(e); }
+  };
+
+  // isSameEntry compare les fichiers eux-mêmes : deux notes peuvent avoir le
+  // même nom dans deux dossiers différents.
+  async function without(handle) {
+    const others = [];
+    for (const h of await list()) if (!await h.isSameEntry(handle)) others.push(h);
+    return others;
+  }
+  const remember = async handle => save([handle, ...await without(handle)].slice(0, MAX));
+  const forget = async handle => save(await without(handle));
+
+  // Ajoute text à la fin, séparé par une ligne vide, avec les fins de ligne
+  // du fichier (Windows ou Unix). Fonction pure : elle ne touche à rien.
+  function append(content, text) {
+    const eol = content.includes('\r\n') ? '\r\n' : '\n';
+    const body = content.replace(/\s+$/, '');
+    return (body.replace('\uFEFF', '') ? body + eol + eol : body) +
+      text.trim().replace(/\r?\n/g, eol) + eol;
+  }
+
+  return { list, remember, forget, append };
+})();
+
+/* ===== 5. Interface ===== */
 const $ = id => document.getElementById(id);
 const plural = (n, s, p) => n + ' ' + (n > 1 ? p : s);
 let doc = null;      // fichier ouvert : { name, handle, original, converted, modified }
@@ -449,7 +507,7 @@ function show(title, message, visible = [], bad = false) {
   $('result').hidden = false;
   $('resultTitle').textContent = title;
   status(message, bad);
-  for (const id of ['output', 'changes', 'dead', 'share', 'copy', 'save', 'remove', 'check', 'undo', 'download'])
+  for (const id of ['output', 'changes', 'dead', 'notes', 'share', 'copy', 'save', 'remove', 'check', 'undo', 'download'])
     $(id).hidden = !visible.includes(id);
 }
 function status(message, bad = false) {
@@ -472,7 +530,9 @@ async function convertText(text, sharedTitle = '') {
   if (sharedTitle && items.length === 1 && !titles.has(items[0].id)) titles.set(items[0].id, sharedTitle);
   $('output').textContent = Converter.extract(items, titles);
   show(plural(items.length, 'lien converti', 'liens convertis'), missing(items, titles).trim(),
-    ['output', 'copy', ...(navigator.share ? ['share'] : [])]);
+    ['output', 'copy', ...(navigator.share ? ['share'] : []), ...(window.showOpenFilePicker ? ['notes'] : [])]);
+  $('share').classList.toggle('main', !window.showOpenFilePicker);
+  drawNotes(await Notes.list());
 }
 
 async function convertFile(file, handle) {
@@ -556,11 +616,83 @@ function removeChecked() {
   show(doc.name, `${plural(ids.size, 'vidéo effacée', 'vidéos effacées')}. Le fichier ne change qu'après enregistrement.`, saveButtons());
 }
 
-async function write(content) {
-  const w = await doc.handle.createWritable();
+async function write(content, target = doc) {
+  const w = await target.handle.createWritable();
   await w.write(content);
   await w.close();
-  doc.modified = (await doc.handle.getFile()).lastModified;
+  target.modified = (await target.handle.getFile()).lastModified;
+}
+
+// Un bouton par note récente, la dernière utilisée en premier.
+function drawNotes(handles) {
+  const button = (label, action, main) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = action;
+    b.classList.toggle('main', main);
+    return b;
+  };
+  $('notes').replaceChildren(
+    ...handles.map((h, i) => button('Ajouter à ' + h.name.replace(/\.[^.]+$/, ''), () => addToNote(h), i === 0)),
+    button(handles.length ? 'Ajouter à une autre note…' : 'Ajouter à une note…', pickNote, !handles.length));
+}
+
+async function pickNote() {
+  try {
+    const [handle] = await window.showOpenFilePicker();
+    if (!/\.(md|markdown|txt)$/i.test(handle.name))
+      return status(`« ${handle.name} » n'est pas une note .md, .markdown ou .txt.`, true);
+    await addToNote(handle);
+  } catch (e) {
+    if (e.name !== 'AbortError') status("Impossible d'ouvrir le sélecteur de fichiers. Utilise « Partager… » ou « Copier ».", true);
+  }
+}
+
+async function addToNote(handle) {
+  const mine = ++job;
+  const buttons = [...$('notes').children];
+  const lock = on => buttons.forEach(b => b.disabled = on); // évite un double ajout
+  lock(true);
+  let target = null;
+  try {
+    // L'autorisation d'abord : le navigateur ne l'accepte que juste après un appui.
+    if (await handle.requestPermission({ mode: 'readwrite' }) !== 'granted')
+      return status("Autorisation refusée : la note n'a pas été modifiée.", true);
+
+    // On relit la note à chaque ajout : Markor a pu la modifier entre-temps.
+    const file = await handle.getFile();
+    let original;
+    try {
+      original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+    } catch (e) {
+      if (e.name !== 'TypeError') throw e;
+      return status("Cette note n'est pas en UTF-8. Elle n'a pas été modifiée.", true);
+    }
+
+    target = { name: file.name, handle, original, modified: file.lastModified,
+               converted: Notes.append(original, $('output').textContent) };
+    await write(target.converted, target);
+    if (await (await handle.getFile()).text() !== target.converted.replace('\uFEFF', '')) throw new Error('écriture incomplète');
+
+    await Notes.remember(handle);
+    if (mine !== job) return;
+    doc = target; // c'est ce que « Annuler l'ajout » utilise
+    show(file.name, 'Vidéo ajoutée à la fin de la note.', ['undo']);
+    $('undo').textContent = "Annuler l'ajout";
+  } catch (e) {
+    if (e.name === 'NotFoundError') {
+      await Notes.forget(handle);
+      drawNotes(await Notes.list());
+      return status('Cette note a été déplacée ou supprimée. Choisis-la à nouveau.', true);
+    }
+    status("L'ajout a échoué. Vérifie ta note, ou utilise « Partager… ».", true);
+    if (target) { // l'écriture avait commencé : on permet de revenir en arrière
+      try { target.modified = (await handle.getFile()).lastModified; } catch { /* inaccessible */ }
+      doc = target;
+      $('undo').hidden = false;
+      $('undo').textContent = 'Rétablir la note';
+    }
+  } finally { lock(false); }
 }
 
 function download(name, content) {
@@ -597,6 +729,7 @@ $('save').onclick = async () => {
     }
     await write(doc.converted);
     show(doc.name, 'Fichier enregistré.', ['undo']);
+    $('undo').textContent = "Rétablir l'original";
   } catch (e) {
     status("Enregistrement impossible à cet emplacement. Vérifie le fichier, ou télécharge une copie convertie.", true);
     $('undo').hidden = false;
@@ -632,7 +765,7 @@ $('copy').onclick = async () => {
   }
 };
 
-/* ===== 5. PWA : service worker et réception d'un partage ===== */
+/* ===== 6. PWA : service worker et réception d'un partage ===== */
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   navigator.serviceWorker.register('sw.js').catch(console.warn);
 
