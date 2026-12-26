@@ -49,6 +49,10 @@
   .hint { color: var(--soft); font-size: .9rem; margin: 0 0 10px; }
   ol { list-style: none; margin: 0 0 12px; padding: 0; }
   li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  #dead label { display: flex; gap: 12px; align-items: flex-start; padding: 4px 0; }
+  #dead input { width: 22px; height: 22px; flex: none; margin: 1px 0 0; accent-color: var(--main); }
+  #dead span { min-width: 0; }
+  #dead a { display: inline-block; padding: 8px 0 4px 34px; color: inherit; font-size: .9rem; }
   li small { color: var(--soft); display: block; }
 </style>
 </head>
@@ -60,10 +64,13 @@
   <p id="status" role="status"></p>
   <pre id="output" hidden></pre>
   <ol id="changes" hidden></ol>
+  <ol id="dead" hidden></ol>
   <div class="actions">
+    <button id="remove" class="main" hidden>Effacer les liens cochés</button>
     <button id="share" class="main" hidden>Partager vers Markor</button>
     <button id="copy" hidden>Copier</button>
     <button id="save" class="main" hidden>Enregistrer dans le fichier</button>
+    <button id="check" hidden>Vérifier les vidéos</button>
     <button id="undo" hidden>Rétablir l'original</button>
     <button id="download" hidden>Télécharger une copie convertie</button>
   </div>
@@ -77,7 +84,7 @@
 
 <section>
   <h2>Un fichier .md</h2>
-  <p class="hint">Seuls les liens YouTube bruts changent. Rien n'est écrit avant ta validation.</p>
+  <p class="hint">Seuls les liens YouTube bruts changent. Rien n'est écrit avant ta validation. Tu peux aussi y chercher les vidéos disparues.</p>
   <button id="open">Choisir un fichier</button>
   <input id="file" type="file" hidden>
 </section>
@@ -186,7 +193,7 @@ const Converter = (() => {
   const extract = (items, titles) =>
     items.map(it => render({ ...it, separator: '\n' }, titles)).join('\n\n');
 
-  return { plan, apply, extract };
+  return { plan, apply, extract, parseUrl };
 })();
 
 /* ===== 2. Titres des vidéos ===== */
@@ -215,7 +222,210 @@ const Titles = (() => {
   return { load };
 })();
 
-/* ===== 3. Interface ===== */
+/* ===== 3. Vidéos inactives : les trouver, puis les effacer ===== */
+const Cleaner = (() => {
+  const DEFAULT_TITLE = 'Vidéo YouTube';
+
+  // L'expression lit de gauche à droite et retient la PREMIÈRE alternative
+  // qui convient : le code et le HTML, placés avant, "avalent" leurs liens,
+  // qui ne sont donc jamais touchés.
+  const TOKEN_SOURCE = [
+    /(?<!`)(?<tick>`+)(?!`).*?(?<!`)\k<tick>(?!`)/,     // `code`
+    // [![image](..)](..)  ou  [lien](..)  ou  ![image](..)
+    /(?<link>\[!\[(?:\\.|[^\]\\])*\]\([^)]*\)\]\([^)]*\)|!?\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*\]\([^)]*\))/,
+    /^\s{0,3}\[[^\]]+\]:\s*\S+/,                        // [ref]: url
+    /<!--.*?-->|<a\b.*?<\/a>/,                          // HTML
+    /<(?<auto>https?:\/\/[^\s<>]+)>/,                   // <url>
+    /<\/?[a-z][^>]*>|=\s*(?:"[^"]*"|'[^']*')/,          // balise, attribut
+    /(?<url>https?:\/\/[^\s<>"'`|]+)/                   // url nue
+  ].map(r => r.source).join('|');
+
+  // Vrai pour chaque ligne de l'en-tête YAML ou d'un bloc de code.
+  function findProtectedLines(lines) {
+
+    const isProtected = new Array(lines.length).fill(false);
+    let first = 0;
+
+    if (lines[0].trim() === "---") {
+      const end = lines.findIndex((l, i) => i > 0 && l.trim() === "---");
+      if (end > 0) {
+        first = end + 1;
+        isProtected.fill(true, 0, first);
+      }
+    }
+
+    let fence = null; // Bloc de code en cours, ex. "```" (null = aucun).
+
+    for (let i = first; i < lines.length; i++) {
+      if (fence) {
+        isProtected[i] = true;
+        const closing = lines[i].match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (closing && closing[1].startsWith(fence)) fence = null;
+      } else {
+        const opening = lines[i].match(/^\s*(?:[-*+]\s+)?(`{3,}(?=[^`]*$)|~{3,})/);
+        if (opening) {
+          isProtected[i] = true;
+          fence = opening[1];
+        }
+      }
+    }
+    return isProtected;
+  }
+
+  // Appelle replacer({ id, text, isImage, source }) pour chaque lien vidéo ;
+  // le texte rendu prend la place du lien.
+  function replaceVideoLinks(line, replacer) {
+
+    return line.replace(new RegExp(TOKEN_SOURCE, "gi"), (...args) => {
+
+      const found = args[0];
+      const groups = args[args.length - 1];
+
+      if (!groups.link) {
+        const address = groups.auto || groups.url;
+        const video = address && Converter.parseUrl(address.replace(/[.,;:!?)\]}*~]*$/, ""));
+        return video
+          ? replacer({ id: video.id, text: "", isImage: false, source: found })
+          : found;
+      }
+
+      // Destination : ce qui se trouve dans la dernière parenthèse.
+      const target = found.match(/\]\(\s*<?([^)\s>]*)[^)]*\)$/)[1];
+
+      const thumb = target.match(
+        /^https?:\/\/(?:img\.youtube|i\d?\.ytimg)\.com\/vi(?:_webp)?\/([A-Za-z0-9_-]{11})\//);
+      const video = thumb ? { id: thumb[1] } : Converter.parseUrl(target);
+      if (!video) return found;
+
+      return replacer({
+        id: video.id,
+        text: found.match(/^(?:\[!|!)?\[((?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*)\]/)[1],
+        isImage: /^(\[!|!)/.test(found),
+        source: found
+      });
+    });
+  }
+
+  // Vidéos du document, sans doublon : [{ id, title }]
+  function listVideos(source) {
+
+    const lines = source.split("\n");
+    const isProtected = findProtectedLines(lines);
+    const videos = new Map(); // Map : un seul élément par identifiant.
+
+    lines.forEach((line, i) => {
+      if (isProtected[i]) return;
+      replaceVideoLinks(line, link => {
+        const title = link.text.replace(/\\([\\[\]`*_<|])/g, "$1");
+        if (!videos.has(link.id)) videos.set(link.id, { id: link.id, title: title });
+        return link.source; // On observe seulement, rien ne change.
+      });
+    });
+
+    return [...videos.values()];
+  }
+
+  // ids : Set des identifiants à effacer.
+  //   - lien seul sur sa ligne : la ligne disparaît ;
+  //   - lien dans une phrase   : le lien part, son texte reste.
+  function removeVideos(source, ids) {
+
+    const lines = source.split("\n");
+    const isProtected = findProtectedLines(lines);
+    const output = [];
+
+    let openId = null;       // Vidéo effacée en fin de ligne précédente...
+    let lineKept = false;    // ... dont la ligne a été conservée.
+    let justDeleted = false; // Une ligne vient d'être supprimée.
+
+    lines.forEach((line, i) => {
+
+      let firstId = null, lastId = null, removed = false;
+
+      const rest = isProtected[i] ? line : replaceVideoLinks(line, link => {
+        firstId ??= link.isImage ? link.id : "";
+        lastId = link.id;
+        if (!ids.has(link.id)) return link.source;
+        removed = true;
+        const keepText = !link.isImage && link.text !== DEFAULT_TITLE &&
+                         !/^https?:/.test(link.text);
+        return keepText ? link.text : "";
+      });
+
+      if (!removed) {
+        // Évite deux lignes vides de suite là où un lien a disparu.
+        const extraBlank = justDeleted && line.trim() === "" &&
+          (output.length === 0 || output[output.length - 1].trim() === "");
+        if (!extraBlank) output.push(line);
+        openId = null;
+        justDeleted = false;
+        return;
+      }
+
+      // Cette ligne est-elle la miniature du lien placé juste au-dessus ?
+      const isThumbnail = openId !== null && firstId === openId &&
+                          /^\s*\[?!\[/.test(line);
+
+      // Que reste-t-il sans les liens ? Rien, ou seulement une puce ?
+      const bare = replaceVideoLinks(line, l => ids.has(l.id) ? "" : l.source);
+      const isEmpty = /^[\s>]*([-*+]|\d+[.)]|#{1,6})?\s*(\[[ x]\])?\s*$/i.test(bare);
+
+      if (isEmpty) {
+        if (!(isThumbnail && lineKept)) justDeleted = true;
+        if (!isThumbnail) lineKept = false;
+      } else if (isThumbnail && lineKept) {
+        // Suite de la phrase : on la recolle à la ligne précédente.
+        const last = output.length - 1;
+        output[last] = /^[.,)]/.test(rest.trim())
+          ? output[last].trimEnd() + rest.trimStart()
+          : output[last].trimEnd() + " " + rest.trimStart();
+      } else {
+        output.push(rest);
+        lineKept = true;
+        justDeleted = false;
+      }
+      openId = lastId;
+    });
+
+    return output.join("\n");
+  }
+
+  // LE CRITÈRE : LA MINIATURE. Pour une vidéo supprimée ou privée, YouTube
+  // renvoie une image grise de 120 pixels de large, au lieu de 480.
+  // On teste "0.jpg", présente pour chaque vidéo disponible, contrairement
+  // aux grandes tailles. Une panne de réseau n'est pas une vidéo morte :
+  // sans image, la réponse est "unknown" et la vidéo est conservée.
+  function videoStatus(id) {
+    return new Promise(resolve => {
+      const image = new Image(); // en mémoire, jamais affichée
+      const timer = setTimeout(() => resolve('unknown'), 10000);
+      const finish = status => { clearTimeout(timer); resolve(status); };
+      image.onload = () => finish(image.naturalWidth <= 120 ? 'inactive' : 'active');
+      image.onerror = () => finish('unknown');
+      image.referrerPolicy = 'no-referrer';
+      image.src = 'https://img.youtube.com/vi/' + id + '/0.jpg';
+    });
+  }
+
+  // Cinq "ouvriers" se servent dans la même file : rapide sans abuser.
+  // Renvoie les vidéos complétées par leur status.
+  async function check(videos, onProgress) {
+    const queue = [...videos], results = [];
+    await Promise.all(Array.from({ length: 5 }, async () => {
+      while (queue.length) {
+        const video = queue.shift();
+        results.push({ ...video, status: await videoStatus(video.id) });
+        onProgress(results.length);
+      }
+    }));
+    // Les réponses arrivent en désordre : on rétablit l'ordre du document.
+    return videos.map(v => results.find(r => r.id === v.id));
+  }
+
+  return { listVideos, removeVideos, check };
+})();
+
+/* ===== 4. Interface ===== */
 const $ = id => document.getElementById(id);
 const plural = (n, s, p) => n + ' ' + (n > 1 ? p : s);
 let doc = null;      // fichier ouvert : { name, handle, original, converted, modified }
@@ -225,7 +435,7 @@ function show(title, message, visible = [], bad = false) {
   $('result').hidden = false;
   $('resultTitle').textContent = title;
   status(message, bad);
-  for (const id of ['output', 'changes', 'share', 'copy', 'save', 'undo', 'download'])
+  for (const id of ['output', 'changes', 'dead', 'share', 'copy', 'save', 'remove', 'check', 'undo', 'download'])
     $(id).hidden = !visible.includes(id);
 }
 function status(message, bad = false) {
@@ -262,7 +472,13 @@ async function convertFile(file, handle) {
     return show(file.name, "Ce fichier n'est pas lisible comme texte UTF-8. Il n'a pas été modifié.", [], true);
   }
   const items = Converter.plan(original);
-  if (!items.length) return show(file.name, 'Aucun lien YouTube brut à convertir. Le fichier reste tel quel.');
+  if (!items.length) {
+    const count = Cleaner.listVideos(original).length;
+    if (!count) return show(file.name, 'Aucun lien YouTube brut à convertir. Le fichier reste tel quel.');
+    // Fichier déjà converti : on peut encore y chercher les vidéos disparues.
+    doc = { name: file.name, handle, original, modified: file.lastModified, converted: original };
+    return show(file.name, `Aucun lien brut à convertir. ${plural(count, 'vidéo peut être vérifiée', 'vidéos peuvent être vérifiées')}.`, ['check']);
+  }
   show(file.name, 'Recherche des titres…');
   const titles = await Titles.load(items);
   if (mine !== job) return;
@@ -276,7 +492,54 @@ async function convertFile(file, handle) {
     return li;
   }));
   show(file.name, `${plural(items.length, 'lien sera converti', 'liens seront convertis')}.` + missing(items, titles),
-    ['changes', 'download', ...(handle ? ['save'] : [])]);
+    ['changes', 'check', ...saveButtons()]);
+}
+
+// Rien à enregistrer tant que le contenu est identique à l'original.
+const saveButtons = () => doc.converted === doc.original ? []
+  : ['download', ...(doc.handle ? ['save'] : [])];
+
+// textContent et non innerHTML : un titre contenant du HTML serait sinon
+// interprété par la page.
+function deadItem(video) {
+  const li = document.createElement('li'), label = document.createElement('label');
+  const box = document.createElement('input'), span = document.createElement('span');
+  const link = document.createElement('a');
+  box.type = 'checkbox'; box.value = video.id; box.checked = true;
+  span.textContent = video.title || 'Vidéo YouTube';
+  label.append(box, span);
+  link.href = 'https://www.youtube.com/watch?v=' + video.id;
+  link.target = '_blank'; link.rel = 'noopener noreferrer';
+  link.textContent = 'Ouvrir pour vérifier';
+  li.append(label, link);
+  return li;
+}
+
+async function checkVideos() {
+  const mine = ++job;
+  const videos = Cleaner.listVideos(doc.converted);
+  show(doc.name, 'Vérification des vidéos…');
+  const results = await Cleaner.check(videos, done => {
+    if (mine === job) status(`Vérification : ${done} sur ${videos.length}`);
+  });
+  if (mine !== job) return; // un autre fichier a été ouvert entre-temps
+  const dead = results.filter(v => v.status === 'inactive');
+  const unknown = results.filter(v => v.status === 'unknown').length;
+  if (unknown === results.length)
+    return show(doc.name, "Aucune image reçue de YouTube : rien n'est effacé. Vérifie ta connexion.", ['check', ...saveButtons()], true);
+  const note = unknown ? ` ${plural(unknown, 'vidéo non vérifiée est conservée', 'vidéos non vérifiées sont conservées')}.` : '';
+  if (!dead.length)
+    return show(doc.name, 'Aucune vidéo inactive trouvée.' + note, ['check', ...saveButtons()]);
+  $('dead').replaceChildren(...dead.map(deadItem));
+  show(doc.name, `${plural(dead.length, 'vidéo inactive', 'vidéos inactives')} sur ${results.length}, supprimées ou privées. Décoche celles à garder.` + note,
+    ['dead', 'remove', ...saveButtons()]);
+}
+
+function removeChecked() {
+  const ids = new Set([...$('dead').querySelectorAll('input:checked')].map(box => box.value));
+  if (!ids.size) return status('Coche au moins une vidéo à effacer.', true);
+  doc.converted = Cleaner.removeVideos(doc.converted, ids);
+  show(doc.name, `${plural(ids.size, 'vidéo effacée', 'vidéos effacées')}. Le fichier ne change qu'après enregistrement.`, saveButtons());
 }
 
 async function write(content) {
@@ -336,6 +599,8 @@ $('undo').onclick = async () => {
     status("Rétablissement impossible sur place : l'original a été téléchargé.", true);
   }
 };
+$('check').onclick = checkVideos;
+$('remove').onclick = removeChecked;
 $('download').onclick = () => download(doc.name, doc.converted);
 
 // Texte seul : ajouter url ou title ferait insérer un second lien par Android.
@@ -353,7 +618,7 @@ $('copy').onclick = async () => {
   }
 };
 
-/* ===== 4. PWA : service worker et réception d'un partage ===== */
+/* ===== 5. PWA : service worker et réception d'un partage ===== */
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   navigator.serviceWorker.register('sw.js').catch(console.warn);
 
